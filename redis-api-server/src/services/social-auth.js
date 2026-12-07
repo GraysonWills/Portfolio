@@ -3,7 +3,8 @@ const {
   DeleteCommand,
   GetCommand,
   PutCommand,
-  QueryCommand
+  QueryCommand,
+  UpdateCommand
 } = require('@aws-sdk/lib-dynamodb');
 
 const { getDdbDoc } = require('./aws/clients');
@@ -251,6 +252,18 @@ function normalizeProviderId(provider) {
   return normalized;
 }
 
+// Extra read permissions are enabled individually after provider app approval.
+// Keep these separate from the permissions required for publishing.
+const ANALYTICS_SCOPES = {
+  google: ['https://www.googleapis.com/auth/youtube.readonly', 'https://www.googleapis.com/auth/yt-analytics.readonly', 'https://www.googleapis.com/auth/yt-analytics-monetary.readonly'],
+  tiktok: ['video.list', 'user.info.stats'],
+  facebook: ['read_insights'],
+  instagram: ['instagram_business_manage_insights'],
+  threads: ['threads_manage_insights'],
+  linkedin: ['r_member_postAnalytics'],
+  mastodon: ['read:statuses']
+};
+
 function getProviderConfig(provider) {
   const id = normalizeProviderId(provider);
   const config = PROVIDERS[id];
@@ -261,6 +274,7 @@ function getProviderConfig(provider) {
   return {
     ...config,
     scopes,
+    analyticsScopes: (ANALYTICS_SCOPES[id] || []).filter(scope => scopeSet(process.env[`SOCIAL_${id.toUpperCase()}_ANALYTICS_SCOPES`]).has(scope)),
     clientId: getEnvValue(config.clientIdEnv),
     clientSecret: getEnvValue(config.clientSecretEnv),
     configId: getEnvValue(config.configIdEnv || []),
@@ -446,6 +460,7 @@ function providerPublicConfig(config) {
     family: config.family,
     configured: Boolean(config.clientId && config.clientSecret && (config.id !== 'mastodon' || config.instanceUrl)),
     scopes: config.scopes,
+    requestedAnalyticsScopes: config.analyticsScopes,
     redirectUri: config.redirectUri
   };
 }
@@ -467,6 +482,9 @@ function providerSupportsRefresh(config) {
   return config.family === 'x'
     || config.family === 'instagram'
     || config.family === 'threads'
+    || config.family === 'tiktok'
+    || config.family === 'linkedin'
+    || config.family === 'reddit'
     || config.family === 'google'
     || config.family === 'microsoft';
 }
@@ -475,10 +493,44 @@ function tokenNeedsRefresh(config, item) {
   if (!providerSupportsRefresh(config) || !item?.token) return false;
   const expiresAtMs = item.expiresAtMs ? Number(item.expiresAtMs) : null;
   if (!expiresAtMs) return false;
-  return Date.now() + TOKEN_REFRESH_SKEW_MS >= expiresAtMs;
+  const skew = ['threads', 'instagram'].includes(config.family) ? 7 * 86400_000 : TOKEN_REFRESH_SKEW_MS;
+  return Date.now() + skew >= expiresAtMs;
 }
 
 async function refreshStoredConnection(config, item) {
+  const key = { pk: item.pk, sk: item.sk };
+  const lease = crypto.randomUUID();
+  const table = getTableName();
+  const db = getDdbDoc();
+  try {
+    await db.send(new UpdateCommand({
+      TableName: table, Key: key,
+      UpdateExpression: 'SET #lease = :lease, #until = :until',
+      ConditionExpression: '#token = :observed AND (attribute_not_exists(#until) OR #until < :now) AND ' +
+        (item.updatedAt === undefined ? 'attribute_not_exists(#updated)' : '#updated = :updated'),
+      ExpressionAttributeNames: { '#updated': 'updatedAt', '#token': 'token', '#lease': 'refreshLease', '#until': 'refreshLeaseUntil' },
+      ExpressionAttributeValues: { ':observed': item.token, ...(item.updatedAt === undefined ? {} : { ':updated': item.updatedAt }), ':lease': lease, ':until': Date.now() + 120000, ':now': Date.now() }
+    }));
+  } catch (error) {
+    if (error.name !== 'ConditionalCheckFailedException') throw error;
+    const latest = await db.send(new GetCommand({ TableName: table, Key: key, ConsistentRead: true }));
+    if (latest.Item && !tokenNeedsRefresh(config, latest.Item)) return latest.Item;
+    throw Object.assign(new Error('Connection changed or renewal is in progress'), { status: 503 });
+  }
+  try {
+    return await exchangeStoredConnection(config, item, lease);
+  } finally {
+    // A reconnect or successful write already removes this lease.
+    await db.send(new UpdateCommand({
+      TableName: table, Key: key, UpdateExpression: 'REMOVE #lease, #until',
+      ConditionExpression: '#lease = :lease',
+      ExpressionAttributeNames: { '#lease': 'refreshLease', '#until': 'refreshLeaseUntil' },
+      ExpressionAttributeValues: { ':lease': lease }
+    })).catch(error => { if (error.name !== 'ConditionalCheckFailedException') throw error; });
+  }
+}
+
+async function exchangeStoredConnection(config, item, lease) {
   const currentToken = decryptJson(item.token);
 
   let nextToken = null;
@@ -488,6 +540,24 @@ async function refreshStoredConnection(config, item) {
   } else if (config.family === 'google') {
     if (!currentToken?.refresh_token) return item;
     nextToken = await refreshGoogleAccessToken(config, currentToken.refresh_token);
+  } else if (config.family === 'tiktok') {
+    if (!currentToken?.refresh_token) return item;
+    nextToken = await refreshTikTokAccessToken(config, currentToken.refresh_token);
+    if (currentToken.open_id && nextToken.open_id && nextToken.open_id !== currentToken.open_id) {
+      throw new Error('TikTok returned a token for a different account');
+    }
+  } else if (config.family === 'reddit' || config.family === 'linkedin') {
+    if (!currentToken.refresh_token) return item;
+    const form = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: currentToken.refresh_token });
+    const headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+    if (config.family === 'reddit') {
+      headers.Authorization = 'Basic ' + Buffer.from(config.clientId + ':' + config.clientSecret).toString('base64');
+      headers['User-Agent'] = getRedditUserAgent();
+    } else {
+      form.set('client_id', config.clientId);
+      form.set('client_secret', config.clientSecret);
+    }
+    nextToken = await fetchJson(config.tokenUrl, { method: 'POST', headers, body: form.toString() });
   } else if (config.family === 'microsoft') {
     if (!currentToken?.refresh_token) return item;
     nextToken = await refreshMicrosoftAccessToken(config, currentToken.refresh_token);
@@ -501,11 +571,14 @@ async function refreshStoredConnection(config, item) {
     return item;
   }
 
+  if (!nextToken?.access_token || !(Number(nextToken.expires_in) > 0)) {
+    throw new Error('Provider returned incomplete renewal data');
+  }
   const mergedToken = {
     ...currentToken,
     ...nextToken,
     refresh_token: nextToken.refresh_token || currentToken.refresh_token,
-    scope: nextToken.scope || currentToken.scope || config.scopes.join(' '),
+    scope: nextToken.scope || currentToken.scope || item.scope || '',
     token_type: nextToken.token_type || currentToken.token_type || 'bearer'
   };
   const expiresInSeconds = Number(mergedToken.expires_in || 0);
@@ -515,15 +588,20 @@ async function refreshStoredConnection(config, item) {
     token: encryptJson(mergedToken),
     ...(item.selectedToken ? { selectedToken: encryptJson(mergedToken) } : {}),
     credentialArtifacts: summarizeTokenPayload(mergedToken, config),
-    scope: String(mergedToken.scope || config.scopes.join(' ')),
+    scope: String(mergedToken.scope || ''),
     updatedAt: refreshedAt,
     tokenRefreshedAt: refreshedAt,
     expiresAtMs: expiresInSeconds > 0 ? Date.now() + (expiresInSeconds * 1000) : undefined
   };
 
+  delete refreshedItem.refreshLease;
+  delete refreshedItem.refreshLeaseUntil;
   await getDdbDoc().send(new PutCommand({
     TableName: getTableName(),
-    Item: refreshedItem
+    Item: refreshedItem,
+    ConditionExpression: '#lease = :lease AND #token = :observed',
+    ExpressionAttributeNames: { '#lease': 'refreshLease', '#token': 'token' },
+    ExpressionAttributeValues: { ':lease': lease, ':observed': item.token }
   }));
 
   return refreshedItem;
@@ -558,6 +636,41 @@ function toConnectionStatus(config, item) {
     scope: item?.scope || config.scopes.join(' '),
     credentialArtifacts: item?.credentialArtifacts || null
   };
+}
+
+// Called by an IAM-invoked schedule for one configured publisher owner.
+async function renewOwnerConnections(sub) {
+  if (!sub) throw new Error('SOCIAL_ANALYTICS_OWNER_SUB is required');
+  let cursor;
+  const failed = [];
+  const renewed = [];
+  const needsConsent = [];
+  do {
+    const page = await getDdbDoc().send(new QueryCommand({
+      TableName: getTableName(), ConsistentRead: true, ExclusiveStartKey: cursor,
+      KeyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)',
+      ExpressionAttributeValues: { ':pk': 'USER#' + sub, ':prefix': 'PROVIDER#' }
+    }));
+    cursor = page.LastEvaluatedKey;
+    for (const item of page.Items || []) {
+      const config = getProviderConfig(item.provider);
+      if (!tokenNeedsRefresh(config, item)) {
+        if (item.expiresAtMs && Number(item.expiresAtMs) < Date.now() + TOKEN_REFRESH_SKEW_MS) needsConsent.push(config.id);
+        continue;
+      }
+      try {
+        const next = await refreshStoredConnection(config, item);
+        if (next.tokenRefreshedAt !== item.tokenRefreshedAt) renewed.push(config.id);
+        else needsConsent.push(config.id);
+      } catch {
+        failed.push(config.id);
+      }
+    }
+  } while (cursor);
+  if (failed.length || needsConsent.length) throw new Error(
+    'Social renewal needs attention. Failed: ' + failed.join(',') + '. Reconnect: ' + needsConsent.join(',')
+  );
+  return { renewed };
 }
 
 async function getProviderStatus(user) {
@@ -634,7 +747,7 @@ async function startOAuth(provider, user, { returnUrl = '' } = {}) {
   if (config.configId) {
     params.set('config_id', config.configId);
   } else {
-    params.set('scope', config.scopes.join(config.scopeSeparator || (config.family === 'meta' ? ',' : ' ')));
+    params.set('scope', [...new Set([...config.scopes, ...config.analyticsScopes])].join(config.scopeSeparator || (config.family === 'meta' ? ',' : ' ')));
   }
   if (config.forceReauth) params.set('force_reauth', 'true');
   for (const [key, value] of Object.entries(config.authParams || {})) {
@@ -765,6 +878,7 @@ async function getPostingCredential(provider, user) {
       item = await refreshStoredConnection(config, item);
       expiresAtMs = item.expiresAtMs ? Number(item.expiresAtMs) : null;
     } catch (refreshErr) {
+      if (refreshErr.status === 503) throw refreshErr;
       if (expiresAtMs && Date.now() >= expiresAtMs) {
         const err = new Error(`${config.label} token refresh failed. Reconnect ${config.label} before posting.`);
         err.status = 409;
@@ -911,6 +1025,31 @@ async function refreshGoogleAccessToken(config, refreshToken) {
       client_secret: config.clientSecret
     }).toString()
   });
+}
+
+async function refreshTikTokAccessToken(config, refreshToken) {
+  let payload;
+  try {
+    payload = await fetchJson(config.tokenUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+        client_key: config.clientId,
+        client_secret: config.clientSecret
+      }).toString()
+    });
+  } catch {
+    // Do not surface provider response data, which may include credentials.
+    throw new Error('TikTok token refresh was rejected or unavailable');
+  }
+  if (payload.error || typeof payload.access_token !== 'string' || !payload.access_token
+    || typeof payload.refresh_token !== 'string' || !payload.refresh_token
+    || !Number.isFinite(Number(payload.expires_in)) || Number(payload.expires_in) <= 0) {
+    throw new Error('TikTok returned an incomplete token response');
+  }
+  return payload;
 }
 
 async function refreshMicrosoftAccessToken(config, refreshToken) {
@@ -1605,7 +1744,10 @@ async function selectProviderAccount(provider, user, { accountId } = {}) {
       selectedToken,
       accountLabel: selectedAccount.label || item.accountLabel || '',
       updatedAt: nowIso()
-    }
+    },
+    ConditionExpression: '#token = :observed AND (attribute_not_exists(#until) OR #until < :now)',
+    ExpressionAttributeNames: { '#token': 'token', '#until': 'refreshLeaseUntil' },
+    ExpressionAttributeValues: { ':observed': item.token, ':now': Date.now() }
   }));
 
   return {
@@ -1656,7 +1798,7 @@ async function buildOAuthReturnUrl(provider, { state = '', status = 'error', err
 }
 
 async function fetchJson(url, options = {}) {
-  const response = await fetch(url, options);
+  const response = await fetch(url, { signal: AbortSignal.timeout(12000), ...options });
   const text = await response.text();
   let payload = null;
   try {
@@ -1681,6 +1823,7 @@ module.exports = {
   normalizeProviderId,
   getProviderConfig,
   getProviderStatus,
+  renewOwnerConnections,
   startOAuth,
   completeOAuth,
   importProviderToken,

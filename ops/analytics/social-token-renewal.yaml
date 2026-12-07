@@ -1,0 +1,23 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Check the portfolio owner's social grants every five minutes.
+Parameters:
+  ApiLambdaArn:
+    Type: String
+    Description: Deployed API function ARN or published alias that includes the maintenance handler.
+Resources:
+  TokenMaintenance:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: rate(5 minutes)
+      State: ENABLED
+      Targets:
+        - Id: PortfolioSocialRenewal
+          Arn: !Ref ApiLambdaArn
+          Input: '{"kind":"social_token_maintenance"}'
+  AllowScheduledInvocation:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiLambdaArn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt TokenMaintenance.Arn

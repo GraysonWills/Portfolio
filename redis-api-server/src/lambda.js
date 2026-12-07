@@ -266,6 +266,11 @@ async function handleInternalEvent(rawEvent) {
     return { statusCode: 400, body: JSON.stringify({ error: 'Invalid event' }) };
   }
 
+  if (event.kind === 'social_token_maintenance') {
+    const { renewOwnerConnections } = require('./services/social-auth');
+    return renewOwnerConnections(process.env.SOCIAL_ANALYTICS_OWNER_SUB);
+  }
+
   if (event.kind === 'publish_blog_post') {
     const { listItemID, scheduleName, sendEmail, topic, userSub } = event;
     if (!listItemID) {

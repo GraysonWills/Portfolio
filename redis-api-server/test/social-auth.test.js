@@ -1141,3 +1141,97 @@ test('imports Mastodon access tokens with an explicit instance URL', async (t) =
   assert.equal(stored[0].selectedAccount.extra.instanceUrl, 'https://mastodon.social');
   assert.equal(JSON.stringify(stored[0]).includes('mastodon-access-token-for-import'), false);
 });
+
+test('TikTok refresh uses client_key and saves rotated credentials for the next refresh', async (t) => {
+  const keys = ['SOCIAL_TIKTOK_CLIENT_KEY', 'SOCIAL_TIKTOK_CLIENT_SECRET',
+    'SOCIAL_AUTH_TOKEN_SECRET', 'SOCIAL_AUTH_TABLE_NAME'];
+  const oldEnv = keys.map((key) => [key, process.env[key]]);
+  const oldFetch = global.fetch;
+  t.after(() => {
+    global.fetch = oldFetch;
+    for (const [key, value] of oldEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    clearPortfolioModuleCache();
+  });
+
+  setMcpTestEnv();
+  process.env.SOCIAL_TIKTOK_CLIENT_KEY = 'example-key';
+  process.env.SOCIAL_TIKTOK_CLIENT_SECRET = 'example-secret';
+  process.env.SOCIAL_AUTH_TOKEN_SECRET = 'test-social-token-secret-32-chars-minimum';
+  const memory = createMemoryDdb();
+  installFakeAws(memory);
+  const service = require('../src/services/social-auth');
+  const user = { sub: 'example-author', username: 'example' };
+  const scope = 'user.info.basic,video.upload,video.publish';
+  const rotations = [];
+  let invalidResponse = false;
+
+  global.fetch = async (url, options = {}) => {
+    const href = String(url);
+    const json = (data) => ({ ok: true, text: async () => JSON.stringify(data) });
+    if (href.startsWith('https://open.tiktokapis.com/v2/user/info/')) {
+      return json({ data: { user: { open_id: 'example-account', display_name: 'Example' } } });
+    }
+    assert.equal(href, 'https://open.tiktokapis.com/v2/oauth/token/');
+    assert.equal(options.method, 'POST');
+    const body = new URLSearchParams(options.body);
+    assert.equal(body.get('client_key'), 'example-key');
+    assert.equal(body.get('client_secret'), 'example-secret');
+    if (body.get('grant_type') === 'authorization_code') {
+      return json({ open_id: 'example-account', scope, expires_in: 3600,
+        access_token: 'fixture-access-0', refresh_token: 'fixture-refresh-0' });
+    }
+    assert.equal(body.get('grant_type'), 'refresh_token');
+    rotations.push(body.get('refresh_token'));
+    if (invalidResponse) return json({ error: 'invalid_grant' });
+    return json({ open_id: 'example-account', scope, expires_in: 3600,
+      access_token: 'fixture-access-' + rotations.length,
+      refresh_token: 'fixture-refresh-' + rotations.length });
+  };
+
+  const { authUrl } = await service.startOAuth('tiktok', user);
+  await service.completeOAuth('tiktok', { code: 'fixture-code', state: new URL(authUrl).searchParams.get('state') });
+  const table = process.env.SOCIAL_AUTH_TABLE_NAME;
+  const getStored = () => memory.valuesForTable(table).find((item) => item.provider === 'tiktok');
+  const expire = () => memory.ddb.send(new PutCommand({
+    TableName: table,
+    Item: { ...getStored(), expiresAtMs: Date.now() - 1000 }
+  }));
+
+  await expire();
+  assert.deepEqual(await service.renewOwnerConnections(user.sub), { renewed: ['tiktok'] });
+  assert.deepEqual(await service.renewOwnerConnections(user.sub), { renewed: [] });
+  assert.equal((await service.getProviderStatus(user)).find((p) => p.provider === 'tiktok').status, 'connected');
+  const first = await service.getPostingCredential('tiktok', user);
+  assert.equal(first.token.access_token, 'fixture-access-1');
+  assert.equal(first.token.refresh_token, 'fixture-refresh-1');
+  assert.equal(first.accountId, 'example-account');
+
+  await expire();
+  const second = await service.getPostingCredential('tiktok', user);
+  assert.equal(second.token.refresh_token, 'fixture-refresh-2');
+  assert.deepEqual(rotations, ['fixture-refresh-0', 'fixture-refresh-1']);
+  assert.doesNotMatch(JSON.stringify(getStored()), /fixture-(?:access|refresh)-/);
+  await expire();
+  const storedToken = getStored().token;
+  invalidResponse = true;
+  await assert.rejects(() => service.getPostingCredential('tiktok', user), {
+    status: 409,
+    message: /Reconnect TikTok/
+  });
+  assert.deepEqual(getStored().token, storedToken);
+});
+
+test('opt-in analytics scopes do not invalidate a publishing-only grant', (t) => {
+  const previous = process.env.SOCIAL_TIKTOK_ANALYTICS_SCOPES;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SOCIAL_TIKTOK_ANALYTICS_SCOPES;
+    else process.env.SOCIAL_TIKTOK_ANALYTICS_SCOPES = previous;
+  });
+  process.env.SOCIAL_TIKTOK_ANALYTICS_SCOPES = 'video.list,user.info.stats,unsupported';
+  const config = socialAuth.getProviderConfig('tiktok');
+  assert.deepEqual(config.analyticsScopes, ['video.list', 'user.info.stats']);
+  assert.ok(!config.scopes.includes('video.list'));
+});

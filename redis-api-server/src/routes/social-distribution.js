@@ -1,6 +1,7 @@
 const express = require('express');
 const requireAuth = require('../middleware/requireAuth');
 const socialDistribution = require('../services/social-distribution');
+const socialPostMetrics = require('../services/social-post-metrics');
 
 const router = express.Router();
 
@@ -16,6 +17,28 @@ function asyncRoute(handler) {
 }
 
 router.use((req, res, next) => requireAuth(req, res, next));
+
+router.use('/metrics', (req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  const owner = process.env.SOCIAL_ANALYTICS_OWNER_SUB;
+  if (process.env.DISABLE_AUTH === 'true' || !owner || req.user?.sub !== owner) return res.sendStatus(403);
+  return next();
+});
+
+router.get('/metrics/youtube/:videoId', asyncRoute(async (req, res) => {
+  const snapshot = await socialPostMetrics.getYouTubePostMetrics(req.user, { videoId: req.params.videoId, startDate: req.query.startDate, endDate: req.query.endDate });
+  res.json(snapshot);
+}));
+
+router.get('/metrics/tiktok/account', asyncRoute(async (req, res) => {
+  res.json(await socialPostMetrics.getTikTokAccountMetrics(req.user));
+}));
+
+router.get('/metrics/tiktok/:videoId', asyncRoute(async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  const snapshot = await socialPostMetrics.getTikTokPostMetrics(req.user, { videoId: req.params.videoId });
+  res.json(snapshot);
+}));
 
 router.get('/settings', asyncRoute(async (req, res) => {
   const settings = await socialDistribution.getSettings(req.user);
