@@ -1201,6 +1201,8 @@ test('TikTok refresh uses client_key and saves rotated credentials for the next 
   }));
 
   await expire();
+  assert.deepEqual(await service.renewOwnerConnections(user.sub), { renewed: ['tiktok'] });
+  assert.deepEqual(await service.renewOwnerConnections(user.sub), { renewed: [] });
   assert.equal((await service.getProviderStatus(user)).find((p) => p.provider === 'tiktok').status, 'connected');
   const first = await service.getPostingCredential('tiktok', user);
   assert.equal(first.token.access_token, 'fixture-access-1');

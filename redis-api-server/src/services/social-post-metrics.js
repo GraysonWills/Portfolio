@@ -59,7 +59,7 @@ async function getYouTubePostMetrics(user, options, dependencies = {}) {
   return {
     ...(withReport ? { dailyReport: await get('https://youtubeanalytics.googleapis.com/v2/reports', {
       ids: 'channel==MINE', filters: 'video==' + videoId, dimensions: 'day', startDate, endDate,
-      metrics: 'views,estimatedMinutesWatched,averageViewDuration,likes,comments,shares,subscribersGained,subscribersLost',
+      metrics: 'views,engagedViews,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,likes,dislikes,comments,shares,videosAddedToPlaylists,videosRemovedFromPlaylists,subscribersGained,subscribersLost',
       sort: 'day'
     }), reportPeriod: { startDate, endDate }, reportSource: 'youtube-analytics-api' } : {}),
     platform: 'youtube',
@@ -127,4 +127,39 @@ async function getTikTokPostMetrics(user, options, dependencies = {}) {
   };
 }
 
-module.exports = { getYouTubePostMetrics, getTikTokPostMetrics };
+async function getTikTokAccountMetrics(user, dependencies = {}) {
+  const getCredential = dependencies.getCredential || require('./social-auth').getPostingCredential;
+  const fetcher = dependencies.fetcher || global.fetch;
+  const credential = await getCredential('tiktok', user);
+  if (!credential?.token?.access_token || !String(credential.scope || '').split(/[\s,]+/).includes('user.info.stats')) {
+    throw requestError(409, 'The TikTok connection needs user.info.stats for account analytics');
+  }
+  const endpoint = new URL('https://open.tiktokapis.com/v2/user/info/');
+  endpoint.searchParams.set('fields', 'open_id,follower_count,following_count,likes_count,video_count');
+  let profile;
+  try {
+    const response = await fetcher(endpoint, {
+      headers: { Authorization: 'Bearer ' + credential.token.access_token },
+      signal: AbortSignal.timeout(5000)
+    });
+    if (response.status === 429) throw requestError(429, 'TikTok account analytics rate limit reached');
+    if (response.status === 401 || response.status === 403) throw requestError(409, 'TikTok account access needs attention');
+    if (!response.ok) throw new Error('Provider failure');
+    const payload = await response.json();
+    if (payload.error?.code !== 'ok' || !payload.data?.user?.open_id) throw new Error('Invalid provider response');
+    profile = payload.data.user;
+  } catch (error) {
+    if ([409, 429].includes(error.status)) throw error;
+    throw requestError(502, 'TikTok account analytics temporarily unavailable');
+  }
+  const accountId = credential.token.open_id || credential.accountId;
+  if (!accountId || profile.open_id !== accountId) throw requestError(409, 'TikTok account identity does not match');
+  return {
+    platform: 'tiktok', source: 'tiktok-display-api', period: 'lifetime',
+    collectedAt: new Date().toISOString(),
+    metrics: { followers: count(profile.follower_count), following: count(profile.following_count),
+      likes: count(profile.likes_count), videos: count(profile.video_count) }
+  };
+}
+
+module.exports = { getYouTubePostMetrics, getTikTokPostMetrics, getTikTokAccountMetrics };

@@ -21,14 +21,17 @@ router.use((req, res, next) => requireAuth(req, res, next));
 router.use('/metrics', (req, res, next) => {
   res.set('Cache-Control', 'private, no-store');
   const owner = process.env.SOCIAL_ANALYTICS_OWNER_SUB;
-  if (!owner || req.user?.sub !== owner) return res.sendStatus(403);
+  if (process.env.DISABLE_AUTH === 'true' || !owner || req.user?.sub !== owner) return res.sendStatus(403);
   return next();
 });
 
 router.get('/metrics/youtube/:videoId', asyncRoute(async (req, res) => {
-  res.set('Cache-Control', 'private, no-store');
   const snapshot = await socialPostMetrics.getYouTubePostMetrics(req.user, { videoId: req.params.videoId, startDate: req.query.startDate, endDate: req.query.endDate });
   res.json(snapshot);
+}));
+
+router.get('/metrics/tiktok/account', asyncRoute(async (req, res) => {
+  res.json(await socialPostMetrics.getTikTokAccountMetrics(req.user));
 }));
 
 router.get('/metrics/tiktok/:videoId', asyncRoute(async (req, res) => {

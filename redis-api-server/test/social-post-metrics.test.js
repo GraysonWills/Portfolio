@@ -104,3 +104,15 @@ test('reads a daily report only after checking the channel and video', async () 
   assert.deepEqual(endpoints, ['/youtube/v3/channels', '/youtube/v3/videos', '/v2/reports']);
   assert.deepEqual(result.dailyReport.rows, []);
 });
+
+test('account counters bind to the TikTok open_id and preserve missing values', async () => {
+  const { getTikTokAccountMetrics } = require('../src/services/social-post-metrics');
+  const fixture = {
+    getCredential: async () => ({ scope: 'user.info.basic,user.info.stats', token: { access_token: 'fixture', open_id: 'account' } }),
+    fetcher: async () => ({ ok: true, json: async () => ({ error: { code: 'ok' }, data: { user: { open_id: 'account', follower_count: 0 } } }) })
+  };
+  assert.deepEqual((await getTikTokAccountMetrics(user, fixture)).metrics, { followers: 0, following: null, likes: null, videos: null });
+  await assert.rejects(getTikTokAccountMetrics(user, { ...fixture, getCredential: async () => ({
+    scope: 'user.info.stats', token: { access_token: 'fixture', open_id: 'another-account' }
+  }) }), { status: 409 });
+});
